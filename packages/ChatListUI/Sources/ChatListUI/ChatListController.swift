@@ -1,4 +1,5 @@
 import Cocoa
+import ChatPermissions
 import FoundationUtils
 import TGUIKit
 import SwiftSignalKit
@@ -13,18 +14,19 @@ import TelegramUtils
 import HiddenChats
 import LocalAnimations
 import Strings
-import AlertsUI
-import StarsUI
-import StoriesUI
+import BasicAlerts
 import ChatHistoryModel
-import ChatUI
 import ChatModeTypes
 import InlineStickerLayer
+import FeatureNavigation
 import InputDataUI
+import FocusFilterCore
 import LoomCore
-import HTMLBubbles
 import AppAnalytics
-import TelegramMediaUtils
+import TelegramMediaImages
+import MediaFetchPolicy
+import MediaFileSaving
+import LockdownDialogs
 
 private final class Arguments {
     let context: any AccountContextProtocol
@@ -90,7 +92,7 @@ public struct UIChatListBuyStarsAction : UIChatListTextAction {
     public var info: NSAttributedString
     
     public func action() {
-        showStarsTopup(context: context, source: .prolongSubscription(.init(context.myPeer!), 500), for: context.window)
+        AppActions.perform(.featureShowStarsProlongSubscriptionTopup, context, (context.window, .init(context.myPeer!), 500))
     }
     
     public func dismiss() {
@@ -173,13 +175,13 @@ public struct UIChatFrozenAction : UIChatListTextAction {
             return (NSAttributedString.Key.link.rawValue, LinkHooks.shared.callbackLink(link, { value in
                 switch value {
                 case "appeal":
-                    ChatUIHooks.shared.executeInAppLink(appealLink.nsstring, context, { peerId, _, _, action in
+                    AppActions.perform(.chatExecuteInAppLink, context, (appealLink.nsstring, { peerId, _, _, action in
                         confirmLockdownChatNavigation(context: context, peerId: peerId) {
                             if let chatController = AppActions.perform(.chatListMakeChatController, context, (.peer(peerId), action)) {
                                 context.bindings.rootNavigation().push(chatController)
                             }
                         }
-                    })
+                    }))
                 default:
                     LinkHooks.shared.openExternalLink(value, false)
                 }
@@ -198,13 +200,13 @@ public struct UICustomLinkAction : UIChatListTextAction {
     
     public func action() {
         let context = self.context
-        ChatUIHooks.shared.executeInAppLink(self.url.nsstring, context, { peerId, _, messageId, action in
+        AppActions.perform(.chatExecuteInAppLink, context, (self.url.nsstring, { peerId, _, messageId, action in
             confirmLockdownChatNavigation(context: context, peerId: peerId) {
                 if let controller = AppActions.perform(.chatListMakeChatAdditionControllerWithFocus, context, (.peer(peerId), .init(messageId: messageId), action)) {
                     context.bindings.rootNavigation().push(controller)
                 }
             }
-        })
+        }))
     }
     
     public func dismiss() {
@@ -231,15 +233,15 @@ public struct UICustomLinkAction : UIChatListTextAction {
         self.id = id
         self.url = url
                
-        let text = ChatMessageEntities.applyMessageEntities(with: [TextEntitiesMessageAttribute(entities: title.entities)], for: title.string, message: nil, context: context, fontSize: .text, openInfo: { peerId, _, messageId, initAction in
+        let text = ChatHistoryModelHooks.shared.applyMessageEntities([TextEntitiesMessageAttribute(entities: title.entities)], title.string, nil, context, .text, { peerId, _, messageId, initAction in
             
-        }, textColor: theme.colors.text, isDark: theme.colors.isDark, bubbled: false).mutableCopy() as! NSMutableAttributedString
+        }, theme.colors.text, theme.colors.link, theme.colors.monospacedPre, theme.colors.monospacedCode, theme.colors.isDark, false).mutableCopy() as! NSMutableAttributedString
         
         InlineStickerItem.apply(to: text, associatedMedia: [:], entities: title.entities, isPremium: true)
         
         self.text = text
         
-        let info = ChatMessageEntities.applyMessageEntities(with: [TextEntitiesMessageAttribute(entities: subtitle.entities)], for: subtitle.string, message: nil, context: context, fontSize: .text, openInfo: { _, _ ,_ , _ in }, textColor: theme.colors.grayText, isDark: theme.colors.isDark, bubbled: false).mutableCopy() as! NSMutableAttributedString
+        let info = ChatHistoryModelHooks.shared.applyMessageEntities([TextEntitiesMessageAttribute(entities: subtitle.entities)], subtitle.string, nil, context, .text, { _, _, _, _ in }, theme.colors.grayText, theme.colors.link, theme.colors.monospacedPre, theme.colors.monospacedCode, theme.colors.isDark, false).mutableCopy() as! NSMutableAttributedString
         
         InlineStickerItem.apply(to: info, associatedMedia: [:], entities: subtitle.entities, isPremium: true)
 
@@ -355,7 +357,7 @@ public enum UIChatListEntry : Identifiable, Comparable {
     
     case chat(EngineChatList.Item, [PeerListState.InputActivities.Activity], UIChatAdditionalItem?, filter: ChatListFilter, generalStatus: ItemHideStatus?, selectedForum: PeerId?, appearMode: PeerListState.AppearMode, hideContent: Bool, folders: FilterData?, communityCategories: [PeerId: ChatListFilterPeerCategories], canPreviewChat: Bool, assistantReply: Bool)
     case group(Int, EngineChatList.GroupItem, Bool, ItemHideStatus, PeerListState.AppearMode, Bool, EngineStorySubscriptions?)
-    case empty(ChatListFilter, PeerListMode, SplitViewState, PeerEquatable?, hideContent: Bool)
+    case empty(ChatListFilter, PeerListMode, SplitViewState, PeerEquatable?, hideContent: Bool, hiddenByFocus: Bool)
     case systemDeprecated(ChatListFilter)
     case auction(ChatListAuctionInfo)
     case sharedFolderUpdated(ChatFolderUpdates)
@@ -382,8 +384,8 @@ public enum UIChatListEntry : Identifiable, Comparable {
             } else {
                 return false
             }
-        case let .empty(filter, mode, state, peer, hideContent):
-            if case .empty(filter, mode, state, peer, hideContent) = rhs {
+        case let .empty(filter, mode, state, peer, hideContent, hiddenByFocus):
+            if case .empty(filter, mode, state, peer, hideContent, hiddenByFocus) = rhs {
                 return true
             } else {
                 return false
@@ -613,8 +615,8 @@ fileprivate func makeChatListEntryItem(_ entry: AppearanceWrapperEntry<UIChatLis
             messages.append(message._asMessage())
         }
         return ChatListRowItem(initialSize, context: arguments.context, stableId: entry.entry.stableId, pinnedType: .none, groupId: item.id, groupItems: item.items, messages: messages, unreadCount: item.unreadCount, animateGroup: animated, hideStatus: hideStatus, appearMode: appearMode, hideContent: hideContent, getHideProgress: arguments.getHideProgress, openStory: arguments.openStory, storyState: storyState)
-    case let .empty(filter, mode, state, peer, hideContent):
-        return ChatListEmptyRowItem(initialSize, stableId: entry.stableId, filter: filter, mode: mode, peer: peer?.peer, layoutState: state, hideContent: hideContent, context: arguments.context, openFilterSettings: arguments.openFilterSettings, createTopic: arguments.createTopic, switchOffForum: arguments.switchOffForum)
+    case let .empty(filter, mode, state, peer, hideContent, hiddenByFocus):
+        return ChatListEmptyRowItem(initialSize, stableId: entry.stableId, filter: filter, mode: mode, peer: peer?.peer, layoutState: state, hideContent: hideContent, hiddenByFocus: hiddenByFocus, context: arguments.context, openFilterSettings: arguments.openFilterSettings, createTopic: arguments.createTopic, switchOffForum: arguments.switchOffForum)
     case .systemDeprecated:
         return ChatListSystemDeprecatedItem(initialSize, stableId: entry.stableId, hideAction: arguments.hideDeprecatedSystem)
     case let .sharedFolderUpdated(updates):
@@ -647,7 +649,7 @@ fileprivate func makeChatListEntryItem(_ entry: AppearanceWrapperEntry<UIChatLis
     case let .aiChat(item, appearMode, hideContent):
         return AIChatListRowItem(initialSize, context: arguments.context, stableId: entry.stableId, item: item, appearMode: appearMode, hideContent: hideContent)
     case let .htmlDemo(_, id):
-        return HTMLDemoChatListRowItem(initialSize, context: arguments.context, stableId: entry.stableId, chat: HTMLDemoCatalog.chat(id)!)
+        return HTMLDemoChatListRowItem(initialSize, context: arguments.context, stableId: entry.stableId, chat: ChatHTMLDemoHooks.shared.chatPreview(id)!)
     }
 }
 
@@ -763,6 +765,7 @@ public class ChatListController<Context: AccountContextProtocol> : PeersListCont
         }
         
         var changedFolder = false
+        var changedPolledFolder = false
         
         updateState { previous in
             var previous = previous
@@ -771,6 +774,9 @@ public class ChatListController<Context: AccountContextProtocol> : PeersListCont
                 current = current.withUpdatedRequest(.Initial(max(Int(context.window.frame.height / 70) + 3, 12), nil), removeAnimation: false).withUpdatedIsTop(true)
                 changedFolder = true
             }
+            if chatListFolderUpdatesPollId(for: previous.filterData.filter) != chatListFolderUpdatesPollId(for: current.filter) {
+                changedPolledFolder = true
+            }
             previous.filterData = current
             return previous
         }
@@ -778,12 +784,14 @@ public class ChatListController<Context: AccountContextProtocol> : PeersListCont
         if changedFolder {
             self.removeRevealStateIfNeeded(nil)
             loomRows?.scrollToTop()
-            if ChatListAgentsFolder.isAgents(data.filter) {
-                self.folderUpdatesDisposable.set(nil)
-            } else {
-                self.folderUpdatesDisposable.set(context.engine.peers.pollChatFolderUpdates(folderId: ChatListUIHooks.shared.chatListFilterId(data.filter)).start())
-            }
             self.genericView.searchView.change(state: .None,  true)
+        }
+        if changedPolledFolder {
+            if let folderId = chatListFolderUpdatesPollId(for: data.filter) {
+                self.folderUpdatesDisposable.set(context.engine.peers.pollChatFolderUpdates(folderId: folderId).start())
+            } else {
+                self.folderUpdatesDisposable.set(nil)
+            }
         }
 
         setCenterTitle(self.defaultBarTitle)
@@ -881,7 +889,7 @@ public class ChatListController<Context: AccountContextProtocol> : PeersListCont
                            if let mediaId = info.media.id {
                                validIds.append(mediaId)
                                if self.preloadStoryResourceDisposables[mediaId] == nil {
-                                   self.preloadStoryResourceDisposables[mediaId] = preloadStoryMedia(context: self.context, info: info).startStrict()
+                                   self.preloadStoryResourceDisposables[mediaId] = (AppActions.perform(.featurePreloadStoryMedia, self.context, info) ?? .complete()).startStrict()
                                }
                            }
                        }
@@ -939,7 +947,7 @@ public class ChatListController<Context: AccountContextProtocol> : PeersListCont
                 _ = context.engine.peers.hideChatFolderUpdates(folderId: ChatListUIHooks.shared.chatListFilterId(filter)).start()
             }
         }, openStory: { initialId, singlePeer, isHidden in
-            ChatUIHooks.shared.showStories(context, isHidden, initialId, singlePeer)
+            AppActions.perform(.chatShowStories, context, (isHidden, initialId, singlePeer))
         }, acceptSession: { session in
             showModalText(for: context.window, text: L.newSessionReview.acceptText, title: L.newSessionReview.acceptTitle, callback: { _ in
                 LoomScreens.open("settings.sessions", context: context, presentation: .push)
@@ -1048,31 +1056,34 @@ public class ChatListController<Context: AccountContextProtocol> : PeersListCont
 
         
         let hiddenChats = HiddenChatsContext.context(for: context.account)
-        let chatHistoryView: Signal<(ChatListViewUpdate, FilterData, Bool, ChatFolderUpdates?), NoError> = combineLatest(filterSignal |> distinctUntilChanged(isEqual: { lhs, rhs in
+        let focusPolicies = ChatListFocusHooks.shared.policies()
+        let focusSelection = chatListFocusSelection(accountId: context.account.id.int64, policies: focusPolicies)
+        let chatHistoryView: Signal<(ChatListFocusViewUpdate, FilterData, Bool, ChatFolderUpdates?), NoError> = combineLatest(filterSignal |> distinctUntilChanged(isEqual: { lhs, rhs in
             return lhs.filter == rhs.filter && lhs.request == rhs.request
-        }), hiddenChats.visibility) |> mapToSignal { data, visibility in
-            
+        }), hiddenChats.visibility, focusSelection) |> mapToSignal { data, visibility, selection in
             let baseFilter: ChatListFilter? = ChatListAgentsFolder.isAgents(data.filter) ? .allChats : data.filter
-            let filtersHiddenChats: Bool
+            let listVisibility: HiddenChatsVisibility
             switch mode.location {
             case .chatList, .savedMessagesChats:
-                filtersHiddenChats = true
+                listVisibility = visibility
             default:
-                filtersHiddenChats = false
+                listVisibility = .unfiltered
             }
-            let archiveState: Signal<HiddenChatsArchiveState, NoError> = filtersHiddenChats && mode.groupId == .root ? hiddenChats.archivedHiddenState(visibility) : .single(.unaffected)
-            let updates: Signal<ChatFolderUpdates?, NoError>
-            if case let .filter(folderId, _, _, folder) = data.filter, folder.isShared {
-                updates = (.single(nil) |> then(context.engine.peers.subscribedChatFolderUpdates(folderId: folderId))) |> distinctUntilChanged
-            } else {
-                updates = .single(nil)
-            }
-            let signal = combineLatest(archiveState, updates, chatListViewForLocation(chatListLocation: mode.location, location: data.request, filter: filtersHiddenChats ? visibility.apply(to: baseFilter) : baseFilter, account: context.account))
-            return  signal |> map { archiveState, updates, view in
-                var view = view
-                if filtersHiddenChats {
-                    view.list = visibility.apply(to: view.list, archive: archiveState)
+            let archive = Promise<HiddenChatsArchiveState>(initializeOnFirstAccess: mode.groupId == .root ? hiddenChats.archivedHiddenState(listVisibility) : .single(.unaffected))
+            let visibleUpdates: ChatListVisibilityTransform = { updates in
+                combineLatest(updates, archive.get()) |> map { update, archiveState in
+                    update.withUpdatedList(listVisibility.apply(to: update.list, archive: archiveState))
                 }
+            }
+            let list = focusFilteredChatListView(chatListLocation: mode.location, location: data.request, filter: listVisibility.apply(to: baseFilter), account: context.account, selection: selection, policies: focusPolicies, visibleUpdates: visibleUpdates)
+            let folderUpdates: Signal<ChatFolderUpdates?, NoError>
+            if case let .filter(folderId, _, _, folder) = data.filter, folder.isShared {
+                folderUpdates = (.single(nil) |> then(context.engine.peers.subscribedChatFolderUpdates(folderId: folderId))) |> distinctUntilChanged
+            } else {
+                folderUpdates = .single(nil)
+            }
+            return combineLatest(list, folderUpdates) |> map { view, updates in
+                let view = ChatListFocusViewUpdate(view: view.view, hiddenByFocus: view.hiddenByFocus && !listVisibility.isPrivate)
                 return (view, data, false, updates)
             }
         }
@@ -1143,7 +1154,7 @@ public class ChatListController<Context: AccountContextProtocol> : PeersListCont
             guard filterData.filter == state.filterData.filter else { return .complete() }
             let rowFolders = FilterData(filter: .allChats, tabs: state.filterData.tabs.filter { !ChatListAgentsFolder.isAgents($0) }, sidebar: false, showTags: state.filterData.showTags, request: .Initial(50, nil), badges: .init(total: 0, filters: []), requestTimestamp: 0, isTop: true)
             let folderUpdates = value.3
-            let update = value.0
+            let update = value.0.view
             let removeNextAnimation = update.removeNextAnimation
             let previous = first.swap((hasEarlier: update.list.hasEarlier,
                                        hasLater: update.list.hasLater))
@@ -1243,8 +1254,8 @@ public class ChatListController<Context: AccountContextProtocol> : PeersListCont
                 }
             }
             if state.mode == .plain, state.forumPeer == nil, appConfiguration.getGeneralValue("dev", orElse: 0) == 1 {
-                for (index, chat) in HTMLDemoCatalog.chats.enumerated() {
-                    mapped.append(.htmlDemo(index, chat.id))
+                for (index, id) in ChatHTMLDemoHooks.shared.chatIds().enumerated() {
+                    mapped.append(.htmlDemo(index, id))
                 }
             }
             
@@ -1252,7 +1263,7 @@ public class ChatListController<Context: AccountContextProtocol> : PeersListCont
             
             if mapped.isEmpty {
                 if !update.list.isLoading {
-                    mapped.append(.empty(filterData.filter, mode, state.splitState, .init(state.forumPeer?.peer), hideContent: state.appear == .short))
+                    mapped.append(.empty(filterData.filter, mode, state.splitState, .init(state.forumPeer?.peer), hideContent: state.appear == .short, hiddenByFocus: value.0.hiddenByFocus))
                 } else {
                     mapped.append(.loading(filterData.filter))
                 }
@@ -1643,7 +1654,7 @@ public class ChatListController<Context: AccountContextProtocol> : PeersListCont
         let board = NSPasteboard(name: pasteboard)
         if let tiff = board.data(forType: .tiff) {
             _ = (putToTemp(imageData: tiff) |> deliverOnMainQueue).start(next: { path in
-                ChatUIHooks.shared.navigateToChatWithFocus(context.bindings.rootNavigation(), context, chatLocation, nil, .files(list: [path], behavior: .automatic))
+                AppActions.perform(.chatNavigateToChatWithFocus, context, (context.bindings.rootNavigation(), chatLocation, nil, .files(list: [path], behavior: .automatic)))
             })
         } else {
             let list = files.filter { path in
@@ -1653,7 +1664,7 @@ public class ChatListController<Context: AccountContextProtocol> : PeersListCont
                 return false
             }
             if !list.isEmpty {
-                ChatUIHooks.shared.navigateToChatWithFocus(context.bindings.rootNavigation(), context, chatLocation, nil, .files(list: list, behavior: .automatic))
+                AppActions.perform(.chatNavigateToChatWithFocus, context, (context.bindings.rootNavigation(), chatLocation, nil, .files(list: list, behavior: .automatic)))
             }
         }
     }
@@ -2108,12 +2119,12 @@ public class ChatListController<Context: AccountContextProtocol> : PeersListCont
         if item is AIChatListRowItem, context.bindings.rootNavigation().modalAction != nil {
             return false
         }
-        if let row = item as? ChatListRowItem, let chat = context.bindings.rootNavigation().controller as? ChatController<Context> {
+        if let row = item as? ChatListRowItem {
             let key = ChatListLoomRows.key(row.entryId)
             let reselect: () -> Void = { [weak self] in
                 self?.openLoomRow(key)
             }
-            if !chat.confirmDiscardRecordingIfNeeded(confirmed: reselect) {
+            if AppActions.perform(.chatConfirmDiscardRecording, context, (context.bindings.rootNavigation().controller, reselect)) == false {
                 return false
             }
         }
@@ -2190,28 +2201,7 @@ public class ChatListController<Context: AccountContextProtocol> : PeersListCont
         let navigation = context.bindings.rootNavigation()
         let instantSelection = row == -1 && loomRows != nil
         if let item = item as? ChatListRowItem {
-            if !isNew, let controller = navigation.controller as? ChatController<Context>, !(item.isForum && !item.isTopic) {
-                switch controller.mode {
-                case .history, .thread, .customChatContents, .customLink, .preview:
-                    if let modalAction = navigation.modalAction {
-                        navigation.controller.invokeNavigation(action: modalAction)
-                    }
-                    if controller.chatInteraction.mode.isSavedMessagesThread {
-                        navigation.removeUntil(ChatController<Context>.self)
-                        let controller = navigation.first {
-                            $0.className == NSStringFromClass(ChatController<Context>.self)
-                        }
-                        if let controller = controller {
-                            navigation.push(controller, !instantSelection)
-                        }
-                    } else {
-                        controller.clearReplyStack()
-                        controller.scrollUpOrToUnread()
-                    }
-                case .scheduled, .pinned:
-                    navigation.back(animated: !instantSelection)
-                }
-                
+            if !isNew, !(item.isForum && !item.isTopic), AppActions.perform(.chatHandleReselect, context, (navigation, instantSelection)) == true {
             } else {
                 
                 let context = self.context

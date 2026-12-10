@@ -7,6 +7,7 @@ import LoomTelegram
 import DocumentXPC
 import ApiCredentials
 import CrashRecoveryUI
+import FocusFilterInfrastructure
 import LockdownMode
 import SharedCore
 import LocalAnimations
@@ -64,6 +65,7 @@ installLoomUpdates()
 installAppActions()
 installLocalAgentHooks()
 installPasscodeUIHooks()
+installNotificationListenerHooks()
 installFilePanelsHooks()
 installTelegramLinksHooks()
 installInputTextViewHooks()
@@ -82,6 +84,7 @@ installCallsCoreUIHooks()
 installPaymentsUIHooks()
 installStarsUIHooks()
 installMediaRecorderUIHooks()
+installVideoRecorderPresentationHooks()
 installProxyUIHooks()
 installGalleryUIHooks()
 installPollResultsUIHooks()
@@ -106,6 +109,7 @@ installChatUIHooks()
 installEntertainmentUIHooks()
 installPeerMediaUIHooks()
 installAuthUIHooks()
+installPassportPhoneInputHooks()
 installGroupCallScreenUIHooks()
 installChatListUIHooks()
 installShareUIHooks()
@@ -113,7 +117,9 @@ installChannelAdminUIHooks()
 installAudioPlayerUIHooks()
 installPeerInfoUIHooks()
 installAIAssistantHooks()
+installAIAssistantActivityHooks()
 installLoomEngines()
+installLoomTelegramReadHooks()
 installLoomAgentScreens()
 installLoomStoreHooks()
 LoomEditorTools.install()
@@ -122,9 +128,7 @@ LaunchTimeline.mark("main.hooksInstalled")
 #endif
 
 #if DEBUG
-if MediaEncryptionLab.runIfRequested() || ExportPasswordLab.runIfRequested() || OptimizeDatabaseLab.runIfRequested() || PasscodeStrengthWindowLab.runIfRequested() || MonochromeLab.runIfRequested() || LoomParityLab.runIfRequested() {
-    exit(0)
-}
+installAppLabs()
 DispatchQueue.main.async { LoomDebugEditor.install(); DevInspector.install(); Mockups.install() }
 #if !APP_STORE
 if UpdateArchitectureLab.runIfRequested() {
@@ -138,6 +142,10 @@ LocalBundleResources.install(RemoteAnimations.shared)
 DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1) {
     DocumentClient.shared.prewarm()
     DocumentClient.fast.prewarm()
+}
+
+if #available(macOS 13.0, *) {
+    FocusExtensionLifecycle.applicationDidLaunch(appGroupIdentifier: ApiEnvironment.group, buildSource: Bundle.main.object(forInfoDictionaryKey: "SOURCE") as? String)
 }
 
 #if DEBUG || LOOM_BENCH

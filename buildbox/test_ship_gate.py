@@ -149,6 +149,22 @@ class ChangeDetectionTests(unittest.TestCase):
         self.assertEqual(result["decision"], "refuse")
         self.assertIn("bump the build number", result["reason"])
 
+    def test_shared_build_setting_preserves_refusal_and_historical_versions(self):
+        head = self.repository.commit("shared versions", {
+            "Telegram-Mac/Info.plist": (PLIST % ("13.3", 100)).replace("<string>100</string>", "<string>$(CURRENT_PROJECT_VERSION)</string>"),
+            "Telegram-Mac/common.xcconfig": "MARKETING_VERSION = 13.3\nCURRENT_PROJECT_VERSION = 100\n",
+        })
+        state = {"commit": head, "build": 100}
+        self.repository.commit("chat", {"packages/ChatUI/Sources/Chat.swift": "b"})
+        self.assertEqual(decide(self.repository, "telegram", state)["decision"], "refuse")
+        self.repository.commit("bump", {"Telegram-Mac/common.xcconfig": "MARKETING_VERSION = 13.3\nCURRENT_PROJECT_VERSION = 101\n"})
+        self.assertEqual(gate.bundle_build(str(self.repository.root), head), 100)
+        self.assertEqual(decide(self.repository, "telegram", state)["decision"], "build")
+        self.repository.commit("revert chat", {"packages/ChatUI/Sources/Chat.swift": "a"})
+        self.assertEqual(decide(self.repository, "telegram", state)["decision"], "skip")
+        self.repository.commit("release", {"Telegram-Mac/common.xcconfig": "MARKETING_VERSION = 13.4\nCURRENT_PROJECT_VERSION = 101\n"})
+        self.assertEqual(decide(self.repository, "telegram", state)["decision"], "build")
+
     def test_variables_override_trailers_and_changes(self):
         self.repository.commit("docs", {"docs/guide.md": "b"})
         self.bump(101, "Bump the build number to 101\n\nSkip-Deploy: telegram")
@@ -232,6 +248,15 @@ class SubmoduleTests(unittest.TestCase):
         self.assertEqual(self.decisions(), ("skip", "build"))
         self.assertEqual(decide(self.repository, "dictator", {"commit": self.base})["paths"], ["tools/agent-harness: Sources/App.swift, Sources/Tool.swift"])
 
+    def test_the_agent_bridge_in_dictator_builds_both(self):
+        move_dictator(self.repository, "bridge", {"Packages/LocalAgent/Sources/LocalAgent/Agent.swift": "a"})
+        self.assertEqual(self.decisions(), ("build", "build"))
+        self.assertEqual(decide(self.repository, "telegram", {"commit": self.base})["paths"], ["tools/agent-harness: Packages/LocalAgent/Sources/LocalAgent/Agent.swift"])
+
+    def test_agent_bridge_tests_build_nothing(self):
+        move_dictator(self.repository, "bridge tests", {"Packages/LocalAgent/Tests/LocalAgentTests/AgentTests.swift": "a"})
+        self.assertEqual(self.decisions(), ("skip", "skip"))
+
     def test_dictator_tests_markdown_and_github_build_nothing(self):
         move_dictator(self.repository, "docs", {"README.md": "b", "NOTES.md": "a", "Tests/AppTests.swift": "b", ".github/ci.yml": "a"})
         self.assertEqual(self.decisions(), ("skip", "skip"))
@@ -292,7 +317,7 @@ class DictatorMoveTests(unittest.TestCase):
             pinned = Repository(repository.root / "tools/agent-harness").commit("Initial commit", {"Package.swift": manifest, "Sources/App.swift": "a"})
             repository.commit("Dictator is a submodule", {".gitmodules": "[submodule \"tools/agent-harness\"]\n"}, {"tools/agent-harness": pinned})
             telegram = decide(repository, "telegram", {"commit": base, "build": 100})
-            self.assertEqual(telegram["paths"], [".gitmodules", "third-party/agent-desktop (submodule)"])
+            self.assertEqual(telegram["paths"], [".gitmodules", "third-party/agent-desktop (submodule)", "submodule tools/agent-harness added or removed"])
             dictator = decide(repository, "dictator", {"commit": base})
             self.assertEqual(dictator["decision"], "build")
             self.assertIn("submodule tools/agent-harness added or removed", dictator["paths"])
